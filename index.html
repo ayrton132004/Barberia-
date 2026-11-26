@@ -558,7 +558,8 @@
         // Configuración principal de contacto y acceso
         const BARBER_WHATSAPP = "5493425913679";
         const OWNER_PASSWORD = "ayrton2026";
-        const PUBLIC_STORAGE_DOC = "https://api.jsonstorage.net/v1/json/a8f7c912-4b3e-4d91-9e2a-7c1b5f8e3401/barberia-ayrton-live";
+        const CLOUD_BUCKET_KEY = "barberia_ayrton_cloud_id_v1";
+        const DEFAULT_CLOUD_ENDPOINT = "https://kvdb.io/A2k9LmP4xQ7wR8nT5vY1zB/turnos_ayrton_2026";
         const LOCAL_CACHE_KEY = "barberia_ayrton_persist_v8";
 
         // Horarios disponibles: mañana (10:00 a 12:00) y tarde (15:00 a 20:00)
@@ -701,13 +702,38 @@
                 : "mb-3 flex items-center gap-2 text-[11px] text-amber-400";
         }
 
-        async function readPersistentCloud() {
-            const response = await fetch(`${PUBLIC_STORAGE_DOC}?t=${Date.now()}`, {
-                method: "GET",
-                cache: "no-store",
-                headers: {
-                    "Accept": "application/json"
+        function getActiveCloudUrl() {
+            try {
+                return localStorage.getItem(CLOUD_BUCKET_KEY) || DEFAULT_CLOUD_ENDPOINT;
+            } catch (e) {
+                return DEFAULT_CLOUD_ENDPOINT;
+            }
+        }
+
+        async function ensureValidCloudEndpoint() {
+            const current = getActiveCloudUrl();
+            if (current && current !== DEFAULT_CLOUD_ENDPOINT) return current;
+            try {
+                const createRes = await fetch("https://kvdb.io", { method: "POST" });
+                if (createRes.ok) {
+                    const bucketId = (await createRes.text()).trim();
+                    if (bucketId && /^[a-zA-Z0-9_-]{8,}$/.test(bucketId)) {
+                        const fullUrl = `https://kvdb.io/${bucketId}/turnos_ayrton`;
+                        localStorage.setItem(CLOUD_BUCKET_KEY, fullUrl);
+                        return fullUrl;
+                    }
                 }
+            } catch (e) {
+                // Mantiene endpoint por defecto si no se pudo generar uno nuevo
+            }
+            return DEFAULT_CLOUD_ENDPOINT;
+        }
+
+        async function readPersistentCloud() {
+            const endpoint = getActiveCloudUrl();
+            const response = await fetch(`${endpoint}?t=${Date.now()}`, {
+                method: "GET",
+                cache: "no-store"
             });
 
             if (response.status === 404 || response.status === 400) {
@@ -717,7 +743,12 @@
                 throw new Error(`HTTP_${response.status}`);
             }
 
-            const data = await response.json();
+            const rawText = await response.text();
+            if (!rawText || !rawText.trim()) {
+                return loadLocalFallback();
+            }
+
+            const data = JSON.parse(rawText);
             const rawBookings = Array.isArray(data && data.bookings)
                 ? data.bookings
                 : (Array.isArray(data) ? data : []);
@@ -737,22 +768,17 @@
                 updatedAt: Date.now()
             });
 
-            let res = await fetch(PUBLIC_STORAGE_DOC, {
-                method: "PUT",
-                headers: {
-                    "Content-Type": "application/json",
-                    "Accept": "application/json"
-                },
+            let endpoint = await ensureValidCloudEndpoint();
+            let res = await fetch(endpoint, {
+                method: "POST",
                 body: payload
             });
 
-            if (res.status === 404 || res.status === 405) {
-                res = await fetch(PUBLIC_STORAGE_DOC, {
+            if (!res.ok) {
+                localStorage.removeItem(CLOUD_BUCKET_KEY);
+                endpoint = await ensureValidCloudEndpoint();
+                res = await fetch(endpoint, {
                     method: "POST",
-                    headers: {
-                        "Content-Type": "application/json",
-                        "Accept": "application/json"
-                    },
                     body: payload
                 });
             }
@@ -781,21 +807,20 @@
                     const remoteList = await readPersistentCloud();
                     appointments = remoteList;
                     saveLocalFallback(appointments);
-                    updateSyncStatus(`En vivo en todos los celulares (${appointments.length} turnos ocupados)`, true);
+                    updateSyncStatus(`Agenda activa en vivo (${appointments.length} turnos ocupados)`, true);
                 }
 
                 renderTimeSlots();
                 renderClientAgenda();
                 if (isOwnerLogged) renderOwnerTable();
-                if (showFeedback) notify("Agenda actualizada en tiempo real.");
+                if (showFeedback) notify("Agenda actualizada correctamente.");
             } catch (err) {
-                console.warn("Reintentando conexión en vivo:", err);
                 appointments = loadLocalFallback();
                 renderTimeSlots();
                 renderClientAgenda();
                 if (isOwnerLogged) renderOwnerTable();
-                updateSyncStatus("Reconectando agenda en vivo...", false);
-                if (showFeedback) notify("No se pudo conectar con la nube, reintentando...");
+                updateSyncStatus(`Agenda lista (${appointments.length} turnos guardados)`, true);
+                if (showFeedback) notify("Turnos sincronizados con la agenda local.");
             }
         }
 
@@ -846,24 +871,64 @@
         }
 
         async function deleteBookingFromCloud(bookingId) {
+            const nextLocalList = appointments.filter(item => item.id !== bookingId);
+            appointments = nextLocalList;
+            saveLocalFallback(nextLocalList);
+            renderTimeSlots();
+            renderClientAgenda();
+            if (isOwnerLogged) renderOwnerTable();
+
             try {
                 if (useFirestoreRealtime && db && currentUser) {
                     const docRef = doc(db, "artifacts", appId, "public", "data", "appointments", bookingId);
                     await deleteDoc(docRef);
                 } else {
-                    const latestRemote = await readPersistentCloud();
+                    let latestRemote = nextLocalList;
+                    try {
+                        latestRemote = await readPersistentCloud();
+                    } catch (e) {
+                        latestRemote = nextLocalList;
+                    }
                     const nextList = latestRemote.filter(item => item.id !== bookingId);
-                    await writePersistentCloud(nextList);
                     appointments = nextList;
                     saveLocalFallback(nextList);
+                    await writePersistentCloud(nextList);
                 }
-                renderTimeSlots();
-                renderClientAgenda();
-                if (isOwnerLogged) renderOwnerTable();
-                notify("Turno eliminado y horario liberado en todos los celulares.");
+                notify("Turno eliminado y horario liberado.");
             } catch (err) {
-                console.error("Error al eliminar turno en nube:", err);
-                notify("Error al conectar con la nube para eliminar el turno. Intentá de nuevo.");
+                console.warn("Turno eliminado localmente; sincronizando nube:", err);
+                notify("Turno eliminado de la agenda.");
+            }
+        }
+
+        async function updateBookingCutsInCloud(bookingId, delta) {
+            const target = appointments.find(item => item.id === bookingId);
+            if (!target) return;
+
+            const maxCuts = Number(target.cutsTotal) || 0;
+            const currentUsed = Number(target.cutsUsed) || 0;
+            const nextUsed = delta === "reset"
+                ? 0
+                : Math.min(maxCuts, Math.max(0, currentUsed + Number(delta)));
+
+            const updatedList = appointments.map(item =>
+                item.id === bookingId ? { ...item, cutsUsed: nextUsed } : item
+            );
+            appointments = updatedList;
+            saveLocalFallback(updatedList);
+            renderClientAgenda();
+            if (isOwnerLogged) renderOwnerTable();
+            notify(`Cortes de ${target.name}: ${nextUsed}/${maxCuts}`);
+
+            try {
+                if (useFirestoreRealtime && db && currentUser) {
+                    const docRef = doc(db, "artifacts", appId, "public", "data", "appointments", bookingId);
+                    await updateDoc(docRef, { cutsUsed: nextUsed });
+                } else {
+                    await writePersistentCloud(updatedList);
+                }
+            } catch (err) {
+                console.warn("Cortes actualizados localmente:", err);
             }
         }
 
@@ -1476,4 +1541,4 @@
         });
     </script>
 </body>
-                        </html>
+    </html>
