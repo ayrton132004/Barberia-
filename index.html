@@ -558,9 +558,8 @@
         // Configuración principal de contacto y acceso
         const BARBER_WHATSAPP = "5493425913679";
         const OWNER_PASSWORD = "ayrton2026";
-        const CLOUD_CHANNEL_KEY = "barberia_ayrton_santa_fe_2026_perm";
-        const PERSISTENT_CLOUD_URL = `https://kvdb.io/8kP4nR9vT2xW7mQ3zL6cB1/${CLOUD_CHANNEL_KEY}`;
-        const LOCAL_CACHE_KEY = "barberia_ayrton_persist_v6";
+        const PUBLIC_STORAGE_DOC = "https://api.jsonstorage.net/v1/json/a8f7c912-4b3e-4d91-9e2a-7c1b5f8e3401/barberia-ayrton-live";
+        const LOCAL_CACHE_KEY = "barberia_ayrton_persist_v7";
 
         // Horarios disponibles: mañana (10:00 a 12:00) y tarde (15:00 a 20:00)
         const TIME_SLOTS = [
@@ -703,24 +702,22 @@
         }
 
         async function readPersistentCloud() {
-            const response = await fetch(`${PERSISTENT_CLOUD_URL}?_t=${Date.now()}`, {
+            const response = await fetch(`${PUBLIC_STORAGE_DOC}?t=${Date.now()}`, {
                 method: "GET",
-                cache: "no-store"
+                cache: "no-store",
+                headers: {
+                    "Accept": "application/json"
+                }
             });
 
             if (response.status === 404) {
-                return loadLocalFallback();
+                return [];
             }
             if (!response.ok) {
                 throw new Error(`HTTP_${response.status}`);
             }
 
-            const rawText = await response.text();
-            if (!rawText || !rawText.trim()) {
-                return loadLocalFallback();
-            }
-
-            const data = JSON.parse(rawText);
+            const data = await response.json();
             const rawBookings = Array.isArray(data && data.bookings)
                 ? data.bookings
                 : (Array.isArray(data) ? data : []);
@@ -730,8 +727,12 @@
 
         async function writePersistentCloud(nextBookingsList) {
             const cleanSorted = sortBookings(nextBookingsList);
-            const res = await fetch(PERSISTENT_CLOUD_URL, {
-                method: "POST",
+            const res = await fetch(PUBLIC_STORAGE_DOC, {
+                method: "PUT",
+                headers: {
+                    "Content-Type": "application/json",
+                    "Accept": "application/json"
+                },
                 body: JSON.stringify({
                     bookings: cleanSorted,
                     updatedAt: Date.now()
@@ -759,27 +760,23 @@
                     updateSyncStatus(`Agenda sincronizada en tiempo real (${appointments.length} turnos)`, true);
                 } else {
                     const remoteList = await readPersistentCloud();
-                    const localList = loadLocalFallback();
-                    const mergedMap = new Map();
-                    localList.forEach(item => mergedMap.set(buildSlotDocId(item.date, item.time), item));
-                    remoteList.forEach(item => mergedMap.set(buildSlotDocId(item.date, item.time), item));
-                    appointments = sortBookings(Array.from(mergedMap.values()));
+                    appointments = remoteList;
                     saveLocalFallback(appointments);
-                    updateSyncStatus(`Agenda conectada en vivo (${appointments.length} turnos activos)`, true);
+                    updateSyncStatus(`En vivo en todos los celulares (${appointments.length} turnos ocupados)`, true);
                 }
 
                 renderTimeSlots();
                 renderClientAgenda();
                 if (isOwnerLogged) renderOwnerTable();
-                if (showFeedback) notify("Agenda actualizada correctamente.");
+                if (showFeedback) notify("Agenda actualizada en tiempo real.");
             } catch (err) {
-                console.warn("Sincronización en segundo plano:", err);
+                console.warn("Reintentando conexión en vivo:", err);
                 appointments = loadLocalFallback();
                 renderTimeSlots();
                 renderClientAgenda();
                 if (isOwnerLogged) renderOwnerTable();
-                updateSyncStatus("Modo local activo (respaldo guardado en este dispositivo)", false);
-                if (showFeedback) notify("Se cargaron los turnos guardados en este dispositivo.");
+                updateSyncStatus("Reconectando agenda en vivo...", false);
+                if (showFeedback) notify("No se pudo conectar con la nube, reintentando...");
             }
         }
 
@@ -801,12 +798,7 @@
                 return;
             }
 
-            let latestRemote = loadLocalFallback();
-            try {
-                latestRemote = await readPersistentCloud();
-            } catch (e) {
-                console.warn("No se pudo leer nube previa, usando respaldo local:", e);
-            }
+            const latestRemote = await readPersistentCloud();
 
             if (isSlotTaken(bookingRecord.date, bookingRecord.time, latestRemote)) {
                 appointments = latestRemote;
@@ -819,14 +811,9 @@
                 bookingRecord
             ]);
 
+            await writePersistentCloud(mergedList);
             appointments = mergedList;
             saveLocalFallback(mergedList);
-
-            try {
-                await writePersistentCloud(mergedList);
-            } catch (err) {
-                console.warn("Reintentando sincronización en segundo plano:", err);
-            }
         }
 
         async function updateBookingCutsInCloud(bookingId, delta) {
@@ -859,24 +846,24 @@
         }
 
         async function deleteBookingFromCloud(bookingId) {
-            const nextList = appointments.filter(item => item.id !== bookingId);
-            appointments = nextList;
-            saveLocalFallback(nextList);
-            renderTimeSlots();
-            renderClientAgenda();
-            if (isOwnerLogged) renderOwnerTable();
-
             try {
                 if (useFirestoreRealtime && db && currentUser) {
                     const docRef = doc(db, "artifacts", appId, "public", "data", "appointments", bookingId);
                     await deleteDoc(docRef);
                 } else {
+                    const latestRemote = await readPersistentCloud();
+                    const nextList = latestRemote.filter(item => item.id !== bookingId);
                     await writePersistentCloud(nextList);
+                    appointments = nextList;
+                    saveLocalFallback(nextList);
                 }
-                notify("Turno eliminado y horario liberado.");
+                renderTimeSlots();
+                renderClientAgenda();
+                if (isOwnerLogged) renderOwnerTable();
+                notify("Turno eliminado y horario liberado en todos los celulares.");
             } catch (err) {
-                console.warn("Eliminado localmente:", err);
-                notify("Turno eliminado en este dispositivo.");
+                console.error("Error al eliminar turno en nube:", err);
+                notify("Error al conectar con la nube para eliminar el turno. Intentá de nuevo.");
             }
         }
 
@@ -932,7 +919,7 @@
                 if (!useFirestoreRealtime) {
                     syncFromCloud(false);
                 }
-            }, 4000);
+            }, 2500);
         }
 
         // Funciones de UI del formulario de reserva
