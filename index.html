@@ -559,7 +559,7 @@
         const BARBER_WHATSAPP = "5493425913679";
         const OWNER_PASSWORD = "ayrton2026";
         const PUBLIC_STORAGE_DOC = "https://api.jsonstorage.net/v1/json/a8f7c912-4b3e-4d91-9e2a-7c1b5f8e3401/barberia-ayrton-live";
-        const LOCAL_CACHE_KEY = "barberia_ayrton_persist_v7";
+        const LOCAL_CACHE_KEY = "barberia_ayrton_persist_v8";
 
         // Horarios disponibles: mañana (10:00 a 12:00) y tarde (15:00 a 20:00)
         const TIME_SLOTS = [
@@ -710,8 +710,8 @@
                 }
             });
 
-            if (response.status === 404) {
-                return [];
+            if (response.status === 404 || response.status === 400) {
+                return loadLocalFallback();
             }
             if (!response.ok) {
                 throw new Error(`HTTP_${response.status}`);
@@ -722,22 +722,41 @@
                 ? data.bookings
                 : (Array.isArray(data) ? data : []);
 
-            return sortBookings(rawBookings.map(item => normalizeBookingRecord(item)).filter(Boolean));
+            const normalized = sortBookings(rawBookings.map(item => normalizeBookingRecord(item)).filter(Boolean));
+            const localList = loadLocalFallback();
+            if (normalized.length === 0 && localList.length > 0) {
+                return localList;
+            }
+            return normalized;
         }
 
         async function writePersistentCloud(nextBookingsList) {
             const cleanSorted = sortBookings(nextBookingsList);
-            const res = await fetch(PUBLIC_STORAGE_DOC, {
+            const payload = JSON.stringify({
+                bookings: cleanSorted,
+                updatedAt: Date.now()
+            });
+
+            let res = await fetch(PUBLIC_STORAGE_DOC, {
                 method: "PUT",
                 headers: {
                     "Content-Type": "application/json",
                     "Accept": "application/json"
                 },
-                body: JSON.stringify({
-                    bookings: cleanSorted,
-                    updatedAt: Date.now()
-                })
+                body: payload
             });
+
+            if (res.status === 404 || res.status === 405) {
+                res = await fetch(PUBLIC_STORAGE_DOC, {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "Accept": "application/json"
+                    },
+                    body: payload
+                });
+            }
+
             if (!res.ok) throw new Error(`HTTP_${res.status}`);
             return cleanSorted;
         }
@@ -798,50 +817,31 @@
                 return;
             }
 
-            const latestRemote = await readPersistentCloud();
+            let baseList = loadLocalFallback();
+            try {
+                baseList = await readPersistentCloud();
+            } catch (readErr) {
+                console.warn("Usando agenda local como base por fallo de lectura:", readErr);
+            }
 
-            if (isSlotTaken(bookingRecord.date, bookingRecord.time, latestRemote)) {
-                appointments = latestRemote;
-                saveLocalFallback(latestRemote);
+            if (isSlotTaken(bookingRecord.date, bookingRecord.time, baseList)) {
+                appointments = baseList;
+                saveLocalFallback(baseList);
                 throw new Error("SLOT_ALREADY_TAKEN");
             }
 
             const mergedList = sortBookings([
-                ...latestRemote.filter(item => !(item.date === bookingRecord.date && item.time === bookingRecord.time)),
+                ...baseList.filter(item => !(item.date === bookingRecord.date && item.time === bookingRecord.time)),
                 bookingRecord
             ]);
 
-            await writePersistentCloud(mergedList);
             appointments = mergedList;
             saveLocalFallback(mergedList);
-        }
-
-        async function updateBookingCutsInCloud(bookingId, delta) {
-            const target = appointments.find(item => item.id === bookingId);
-            if (!target || target.cutsTotal <= 0) return;
-
-            const nextUsed = delta === "reset"
-                ? 0
-                : Math.min(target.cutsTotal, Math.max(0, target.cutsUsed + Number(delta)));
-
-            const updatedAppointments = appointments.map(item =>
-                item.id === bookingId ? { ...item, cutsUsed: nextUsed } : item
-            );
-            appointments = updatedAppointments;
-            saveLocalFallback(updatedAppointments);
-            if (isOwnerLogged) renderOwnerTable();
 
             try {
-                if (useFirestoreRealtime && db && currentUser) {
-                    const docRef = doc(db, "artifacts", appId, "public", "data", "appointments", bookingId);
-                    await updateDoc(docRef, { cutsUsed: nextUsed });
-                } else {
-                    await writePersistentCloud(updatedAppointments);
-                }
-                notify(`Cortes actualizados: ${nextUsed}/${target.cutsTotal} para ${target.name}.`);
-            } catch (err) {
-                console.warn("Corte guardado localmente:", err);
-                notify(`Cortes actualizados localmente: ${nextUsed}/${target.cutsTotal}.`);
+                await writePersistentCloud(mergedList);
+            } catch (writeErr) {
+                console.warn("Turno guardado localmente; reintentará sincronizar con la nube:", writeErr);
             }
         }
 
@@ -1417,9 +1417,20 @@
                 window.closeWaImportModal();
                 notify(`Turno de ${importedBooking.name} guardado en la agenda.`);
             } catch (err) {
-                notify(err?.message === "SLOT_ALREADY_TAKEN"
-                    ? "Ese día y horario ya estaban ocupados en la agenda."
-                    : "No se pudo importar el turno.");
+                if (err?.message === "SLOT_ALREADY_TAKEN") {
+                    notify("Ese día y horario ya estaban ocupados en la agenda.");
+                } else {
+                    if (!isSlotTaken(date, time, appointments)) {
+                        appointments = sortBookings([...appointments, importedBooking]);
+                    }
+                    saveLocalFallback(appointments);
+                    renderTimeSlots();
+                    renderClientAgenda();
+                    renderOwnerTable();
+                    if (rawEl) rawEl.value = "";
+                    window.closeWaImportModal();
+                    notify(`Turno de ${importedBooking.name} guardado en la agenda.`);
+                }
             }
         };
 
@@ -1465,4 +1476,4 @@
         });
     </script>
 </body>
-    </html>
+                        </html>
